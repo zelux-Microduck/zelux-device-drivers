@@ -112,10 +112,11 @@ class FanTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = AsyncMock(), AsyncMock()
         reader.readline.side_effect = asyncio.TimeoutError()
         writer.write, writer.close = Mock(), Mock()
-        with patch("asyncio.open_unix_connection", AsyncMock(return_value=(reader, writer)), create=True):
-            with self.assertRaises(FanUnavailable) as caught:
-                await FanHelper("/fake").call({"op": "status"})
-        self.assertNotIsInstance(caught.exception, FanOutcomeUnknown)
+        for op in ("status", "pwm_readiness"):
+            with patch("asyncio.open_unix_connection", AsyncMock(return_value=(reader, writer)), create=True):
+                with self.assertRaises(FanUnavailable) as caught:
+                    await FanHelper("/fake").call({"op": op})
+            self.assertNotIsInstance(caught.exception, FanOutcomeUnknown)
 
 
 if __name__ == "__main__":
