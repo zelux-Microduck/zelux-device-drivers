@@ -58,7 +58,8 @@ def test_timeout_kills_and_reaps_child(tmp_path):
     process = Process()
     async def spawn(*args, **kwargs):
         return process
-    with patch('shutil.which', return_value='ffmpeg'), patch('asyncio.create_subprocess_exec', side_effect=spawn):
+    with patch.object(camera, '_device_capabilities', return_value=('uvcvideo', 1)), \
+         patch('shutil.which', return_value='ffmpeg'), patch('asyncio.create_subprocess_exec', side_effect=spawn):
         assert not asyncio.run(camera.snapshot(str(tmp_path / 'shot.png')))
     assert process.killed and process.reaped
     assert 'TimeoutError' in camera.last_error
@@ -71,7 +72,8 @@ def test_rejects_jpeg_masquerading_as_png(tmp_path):
         async def wait():
             return 0
         return SimpleNamespace(returncode=0, wait=wait)
-    with patch('shutil.which', return_value='ffmpeg'), patch('asyncio.create_subprocess_exec', side_effect=spawn):
+    with patch.object(camera, '_device_capabilities', return_value=('uvcvideo', 1)), \
+         patch('shutil.which', return_value='ffmpeg'), patch('asyncio.create_subprocess_exec', side_effect=spawn):
         assert not asyncio.run(camera.snapshot(str(tmp_path / 'shot.png')))
     assert not (tmp_path / 'shot.png').exists()
     assert 'not PNG' in camera.last_error
@@ -153,3 +155,22 @@ def test_isp_runtime_is_verified_and_scoped_to_worker_environment(tmp_path):
 
 def test_missing_optional_isp_runtime_preserves_os_path(tmp_path):
     assert RadxaCamera._sunxi_environment(tmp_path / 'not-installed') is None
+
+
+def test_failed_probe_never_falls_back_to_generic_ffmpeg(tmp_path):
+    camera = RadxaCamera(None, device='/dev/video0')
+    with patch.object(camera, '_device_capabilities', return_value=('', 0)), \
+         patch('shutil.which', return_value='ffmpeg'), \
+         patch('asyncio.create_subprocess_exec') as spawn:
+        assert not asyncio.run(camera.snapshot(str(tmp_path / 'shot.png')))
+    spawn.assert_not_called()
+    assert 'Cannot identify camera driver' in camera.last_error
+
+
+def test_successful_driver_probe_is_cached_not_reopened():
+    camera = RadxaCamera(None, device='/dev/video0')
+    with patch.object(camera, '_device_capabilities', return_value=('sunxi-vin', 0x1000)) as probe:
+        assert camera._capture_capabilities('/dev/video0')[0] == 'sunxi-vin'
+        probe.side_effect = AssertionError('must not reopen cached VIN node')
+        assert camera._capture_capabilities('/dev/video0')[0] == 'sunxi-vin'
+        assert probe.call_count == 1

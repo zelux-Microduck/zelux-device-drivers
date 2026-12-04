@@ -64,7 +64,7 @@ class Isp:
             self.pointer = None
 
 
-def capture(device: str, output: Path, frames: int = 45) -> None:
+def capture(device: str, output: Path | None, frames: int = 45, fps: int = 10) -> None:
     import fcntl
 
     if C.sizeof(C.c_void_p) != 8:
@@ -130,7 +130,11 @@ def capture(device: str, output: Path, frames: int = 45) -> None:
         ioctl(18, bytearray(struct.pack('I', 9)), write_only=True)
         streaming = True
         deadline = time.monotonic() + 5
-        for frame in range(frames):
+        frame = 0
+        next_output = 0.0
+        while output is None or frame < frames:
+            if output is None:
+                deadline = time.monotonic() + 5
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
                 raise TimeoutError('Camera frame timeout')
@@ -141,9 +145,14 @@ def capture(device: str, output: Path, frames: int = 45) -> None:
             offset = struct.unpack_from('I', plane, 16)[0]
             if index >= len(mappings) or used - offset != 640 * 480 * 3 // 2:
                 raise RuntimeError('Unexpected NV12 frame layout')
-            if frame == frames - 1:
+            if output is None and frame >= frames and time.monotonic() >= next_output:
+                sys.stdout.buffer.write(mappings[index][offset:used])
+                sys.stdout.buffer.flush()
+                next_output = time.monotonic() + 1 / fps
+            elif output is not None and frame == frames - 1:
                 output.write_bytes(mappings[index][offset:used])
             ioctl(15, value)
+            frame += 1
     finally:
         try:
             if streaming:
@@ -161,10 +170,22 @@ def capture(device: str, output: Path, frames: int = 45) -> None:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--device', required=True)
-    parser.add_argument('--output', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', type=Path)
+    mode.add_argument('--stream', action='store_true')
+    parser.add_argument('--fps', type=int, choices=range(1, 16), default=10)
     args = parser.parse_args()
+    if args.stream:
+        # Vendor C libraries print to fd 1. Keep those messages out of raw video.
+        raw_fd = os.dup(1)
+        os.dup2(2, 1)
+        sys.stdout = os.fdopen(raw_fd, 'w', buffering=1)
+        import signal
+        def terminate(signum, frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, terminate)
     try:
-        capture(args.device, args.output)
+        capture(args.device, args.output, fps=args.fps)
     except Exception as error:
         print(f'Allwinner camera: {type(error).__name__}: {error}', file=sys.stderr)
         return 1

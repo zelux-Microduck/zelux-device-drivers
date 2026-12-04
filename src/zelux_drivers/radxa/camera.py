@@ -21,12 +21,18 @@ class RadxaCamera:
         self.last_error = ''
         self._lock = asyncio.Lock()
         self._detected_device = None
+        self._capabilities = {}
+        self._preview_cleanup = None
 
     async def start(self) -> None:
         return None
 
     async def stop(self) -> None:
-        return None
+        await self.wait_preview_closed()
+
+    async def wait_preview_closed(self) -> None:
+        if self._preview_cleanup:
+            await asyncio.shield(self._preview_cleanup)
 
     def info(self) -> dict:
         # Opening/closing a VIN node during capture can reset its pipeline.
@@ -41,8 +47,38 @@ class RadxaCamera:
                 "verified": False if self.last_error else None}
 
     async def snapshot(self, path: str) -> bool:
-        async with self._lock:
+        # HTTP disconnect and child shutdown are asynchronous. Do not probe or
+        # reopen the vendor node until cleanup has really relinquished ownership.
+        try:
+            await asyncio.wait_for(self._lock.acquire(), 5)
+        except asyncio.TimeoutError:
+            self.last_error = 'Camera busy; stop preview and wait for capture to close'
+            return False
+        try:
             return await self._snapshot(path)
+        except Exception as exc:
+            self.last_error = f'{type(exc).__name__}: {exc}'
+            return False
+        finally:
+            self._lock.release()
+
+    def _capture_capabilities(self, device):
+        # A failed QUERYCAP (e.g. EBUSY) is not evidence of a generic V4L2
+        # camera. Reopening/closing a VIN node may itself reset its pipeline.
+        if device not in self._capabilities:
+            value = self._device_capabilities(Path(device))
+            if not value[0]:
+                raise RuntimeError('Cannot identify camera driver; device may still be busy')
+            self._capabilities[device] = value
+        return self._capabilities[device]
+
+    async def preview_frames(self):
+        """One bounded, isolated capture/encoder pair; disconnect releases hardware."""
+        from .camera_stream import preview_frames
+        from contextlib import aclosing
+        async with aclosing(preview_frames(self)) as frames:
+            async for frame in frames:
+                yield frame
 
     async def _snapshot(self, path: str) -> bool:
         target = Path(path)
@@ -57,7 +93,7 @@ class RadxaCamera:
         self._detected_device = dev
         commands = []
         if dev and shutil.which("ffmpeg"):
-            driver, _ = self._device_capabilities(Path(dev))
+            driver, _ = self._capture_capabilities(dev)
             if driver == 'sunxi-vin':
                 raw = output.with_suffix('.nv12')
                 commands.append([
