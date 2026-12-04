@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
-import socket
+import struct
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 
@@ -13,6 +16,9 @@ class RadxaCamera:
         self.ctx = ctx
         self.device = device
         self.stream_port = stream_port
+        self.last_error = ''
+        self._lock = asyncio.Lock()
+        self._detected_device = None
 
     async def start(self) -> None:
         return None
@@ -21,40 +27,120 @@ class RadxaCamera:
         return None
 
     def info(self) -> dict:
-        dev = self.device or self._video_device()
-        return {"driver": "v4l2-libcamera", "device": dev, "available": bool(dev)}
+        # Opening/closing a VIN node during capture can reset its pipeline.
+        dev = self.device or self._detected_device
+        if dev is None and not self._lock.locked():
+            dev = self._video_device()
+            self._detected_device = dev
+        tools = [name for name in ('ffmpeg', 'rpicam-still', 'libcamera-still') if shutil.which(name)]
+        return {"driver": "v4l2-libcamera", "device": dev,
+                "available": bool(tools) and bool(dev or any(t != 'ffmpeg' for t in tools)),
+                "tools": tools, "last_error": self.last_error,
+                "verified": False if self.last_error else None}
 
     async def snapshot(self, path: str) -> bool:
+        async with self._lock:
+            return await self._snapshot(path)
+
+    async def _snapshot(self, path: str) -> bool:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        dev = self.device or self._video_device()
-        commands: list[tuple[list[str], Path]] = []
+        # Capture into a private temporary directory; never report stale files as success.
+        with tempfile.TemporaryDirectory(prefix='.camera-', dir=target.parent) as directory:
+            output = Path(directory) / target.name
+            return await self._capture(output, target)
+
+    async def _capture(self, output: Path, target: Path) -> bool:
+        dev = self.device or self._detected_device or self._video_device()
+        self._detected_device = dev
+        commands = []
         if dev and shutil.which("ffmpeg"):
-            commands.append((["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
-                              "-i", dev, "-frames:v", "1", "-y", str(target)], target))
-        if shutil.which("libcamera-still"):
-            jpg = target.with_suffix(".jpg")
-            commands.append((["libcamera-still", "-n", "-t", "1", "--width", "1280",
-                              "--height", "720", "-o", str(jpg)], jpg))
-        for command, output in commands:
+            driver, _ = self._device_capabilities(Path(dev))
+            if driver == 'sunxi-vin':
+                raw = output.with_suffix('.nv12')
+                commands.append([
+                    [sys.executable, str(Path(__file__).with_name('sunxi_capture.py')),
+                     '--device', dev, '--output', str(raw)],
+                    ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'rawvideo',
+                     '-pixel_format', 'nv12', '-video_size', '640x480', '-i', str(raw),
+                     '-frames:v', '1', '-y', str(output)]])
+            else:
+                commands.append([["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
+                                  "-i", dev, "-frames:v", "1", "-y", str(output)]])
+        # A named V4L2 device must not silently fall back to a different camera.
+        if not self.device:
+            for tool in ('rpicam-still', 'libcamera-still'):
+                if shutil.which(tool):
+                    commands.append([[tool, '-n', '-t', '1000', '--width', '1280',
+                                      '--height', '720', '--encoding', 'png', '-o', str(output)]])
+        errors = []
+        for pipeline in commands:
+            command = pipeline[0]
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                await asyncio.wait_for(proc.wait(), timeout=8)
-                if proc.returncode == 0 and output.exists():
+                output.unlink(missing_ok=True)
+                for command in pipeline:
+                    await self._run(command)
+                if output.is_file() and output.stat().st_size:
+                    # Agent's image contract is PNG, not a differently named JPEG.
+                    with output.open('rb') as image:
+                        signature = image.read(8)
+                    if target.suffix.lower() == '.png' and signature != b'\x89PNG\r\n\x1a\n':
+                        errors.append(command[0] + ': output is not PNG')
+                        continue
+                    os.replace(output, target)
+                    self.last_error = ''
                     return True
-            except Exception:
-                continue
+                errors.append(command[0] + ': no valid image')
+            except Exception as exc:
+                errors.append(command[0] + ': ' + type(exc).__name__ + ': ' + str(exc))
+        self.last_error = '; '.join(errors)[-2048:] if errors else 'No capture tool/device: check CSI sensor, media pipeline and ffmpeg/libcamera installation'
         return False
 
+    @staticmethod
+    async def _run(command):
+        # Files avoid pipe deadlock; native ISP runs only in the bounded worker.
+        with tempfile.TemporaryFile() as stderr:
+            proc = await asyncio.create_subprocess_exec(
+                *command, stdout=subprocess.DEVNULL, stderr=stderr)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=8)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            if proc.returncode:
+                stderr.seek(0)
+                raise RuntimeError(stderr.read(2048).decode(errors='replace').strip()
+                                   or f'exit status {proc.returncode}')
+
     def stream_url(self) -> str | None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(0.15)
-        try:
-            return "/camera/stream" if sock.connect_ex(("127.0.0.1", self.stream_port)) == 0 else None
-        finally:
-            sock.close()
+        # No Agent streaming route exists yet; an unrelated open port is not a stream.
+        return None
 
     @staticmethod
     def _video_device() -> str | None:
-        return next((str(path) for path in sorted(Path("/dev").glob("video*"))), None)
+        return next((str(path) for path in sorted(Path('/dev').glob('video*'))
+                     if RadxaCamera._capture_device(path)), None)
+
+    @staticmethod
+    def _capture_device(path: Path) -> bool:
+        driver, caps = RadxaCamera._device_capabilities(path)
+        return not bool(caps & (0x4000 | 0x8000)) and (
+            bool(caps & 1) or (driver == 'sunxi-vin' and bool(caps & 0x1000)))
+
+    @staticmethod
+    def _device_capabilities(path: Path) -> tuple[str, int]:
+        try:
+            import fcntl
+            capability = bytearray(104)
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                fcntl.ioctl(fd, 0x80685600, capability, True)  # VIDIOC_QUERYCAP
+            finally:
+                os.close(fd)
+            caps, device_caps = struct.unpack_from('II', capability, 84)
+            if caps & 0x80000000:  # V4L2_CAP_DEVICE_CAPS
+                caps = device_caps
+            return bytes(capability[:16]).split(b'\0')[0].decode(errors='replace'), caps
+        except (ImportError, OSError):
+            return '', 0
