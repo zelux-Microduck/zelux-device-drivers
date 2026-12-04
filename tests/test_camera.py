@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -128,3 +130,26 @@ def test_status_does_not_reopen_vendor_node_while_capturing():
                 camera.info()
                 probe.assert_not_called()
     asyncio.run(check())
+
+
+def test_isp_runtime_is_verified_and_scoped_to_worker_environment(tmp_path):
+    libraries = {}
+    for name in ('libAWIspApi.so', 'libisp.so', 'libisp_ini.so'):
+        (tmp_path / name).write_bytes(name.encode())
+        libraries[name] = hashlib.sha256(name.encode()).hexdigest()
+    (tmp_path / 'manifest.json').write_text(json.dumps({
+        'schema': 'zelux.camera-isp-build/v1', 'isp_version': 602,
+        'profile': 'imx219_1080p_isp_cfg', 'libraries': libraries}))
+    with patch.dict('os.environ', {'LD_LIBRARY_PATH': '/original'}):
+        env = RadxaCamera._sunxi_environment(tmp_path)
+        assert env['LD_LIBRARY_PATH'] == str(tmp_path.resolve())
+        import os
+        assert os.environ['LD_LIBRARY_PATH'] == '/original'
+    (tmp_path / 'libisp.so').write_bytes(b'changed runtime')
+    import pytest
+    with pytest.raises(RuntimeError, match='checksum mismatch'):
+        RadxaCamera._sunxi_environment(tmp_path)
+
+
+def test_missing_optional_isp_runtime_preserves_os_path(tmp_path):
+    assert RadxaCamera._sunxi_environment(tmp_path / 'not-installed') is None

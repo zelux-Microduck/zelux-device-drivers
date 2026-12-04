@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import shutil
 import struct
@@ -99,9 +101,12 @@ class RadxaCamera:
     @staticmethod
     async def _run(command):
         # Files avoid pipe deadlock; native ISP runs only in the bounded worker.
+        env = None
+        if len(command) > 1 and command[1] == str(Path(__file__).with_name('sunxi_capture.py')):
+            env = RadxaCamera._sunxi_environment()
         with tempfile.TemporaryFile() as stderr:
             proc = await asyncio.create_subprocess_exec(
-                *command, stdout=subprocess.DEVNULL, stderr=stderr)
+                *command, stdout=subprocess.DEVNULL, stderr=stderr, env=env)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=8)
             finally:
@@ -112,6 +117,25 @@ class RadxaCamera:
                 stderr.seek(0)
                 raise RuntimeError(stderr.read(2048).decode(errors='replace').strip()
                                    or f'exit status {proc.returncode}')
+
+    @staticmethod
+    def _sunxi_environment(runtime: Path | None = None):
+        runtime = runtime if runtime is not None else Path('/opt/zelux/camera/isp602/current')
+        if not runtime.exists() and not runtime.is_symlink():
+            return None  # Other installations continue to use their OS ISP.
+        manifest = json.loads((runtime / 'manifest.json').read_text())
+        if (manifest.get('schema') != 'zelux.camera-isp-build/v1'
+                or manifest.get('isp_version') != 602
+                or manifest.get('profile') != 'imx219_1080p_isp_cfg'):
+            raise RuntimeError('Invalid IMX219 ISP runtime manifest')
+        for name in ('libAWIspApi.so', 'libisp.so', 'libisp_ini.so'):
+            digest = hashlib.sha256((runtime / name).read_bytes()).hexdigest()
+            if manifest.get('libraries', {}).get(name) != digest:
+                raise RuntimeError(f'IMX219 ISP runtime checksum mismatch: {name}')
+        env = os.environ.copy()
+        # Only the camera worker gets this search path, never Agent or FFmpeg.
+        env['LD_LIBRARY_PATH'] = str(runtime.resolve())
+        return env
 
     def stream_url(self) -> str | None:
         # No Agent streaming route exists yet; an unrelated open port is not a stream.
