@@ -18,7 +18,7 @@ import time
 from typing import Iterable
 
 from ..errors import hardware
-from ..base import JOINT_IDS
+from ..base import JOINT_IDS, JOINT_NAMES
 
 log = logging.getLogger("zeluxd.servo")
 
@@ -636,6 +636,31 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def simulation_center_profile():
+    return {"schema": "zelux.servo-maintenance/v1", "available": True,
+            "profile_id": "sim-hd1910", "layout_id": "microduck-15", "register_map": "feetech-sts-hd1910/v1",
+            "joints": [{"id": i, "name": n} for i, n in zip(JOINT_IDS, JOINT_NAMES)],
+            "target": CENTER, "unit": "ticks", "ticks_per_turn": FULL_TURN,
+            "position_min": 0, "position_max": FULL_TURN - 1,
+            "offset_min": -2047, "offset_max": 2047, "capabilities": dict.fromkeys(
+                ("center", "restore", "goal", "torque", "read", "registers", "software_direction"), True)}
+
+
+def simulation_center_preview(sid, sample, expected=None):
+    if expected is not None:
+        observed, approved = sample["pos"], expected["raw_pos"]
+        if (abs(decode_signed_feedback(observed) - decode_signed_feedback(approved)) > 2
+                or sample["offset"] != expected["offset"]):
+            raise ValueError(f"{sid} 号模拟预览已过期")
+        center_position(sample)
+        sample = {**sample, "pos": approved}
+    offset = plan_center_offsets({sid: sample})[sid]
+    pos = center_position(sample)
+    return {"id": sid, "raw_pos": sample["pos"], "pos": pos, "target": CENTER,
+            "offset": sample["offset"], "planned_offset": offset, "torque": sample["torque"],
+            "diff_deg": round((CENTER - pos) * 360 / FULL_TURN, 1)}
+
+
 class RadxaServo:
     """给 `hal/radxa.py` 用的舵机部分。方法名与 `hal/base.py` 的 `servo_*` 对齐。"""
 
@@ -654,6 +679,7 @@ class RadxaServo:
         self._ipc_socket: socket.socket | None = None
         self._ipc_reader = None
         self._session_id: str | None = None
+        self._maintenance: dict = {}
         self._rpc_id = 0
         self._taken = False
         self._took_ms = 0
@@ -694,6 +720,8 @@ class RadxaServo:
             error = response["error"]
             message = str(error.get("message", "robotd refused servo operation"))
             code = error.get("code")
+            if params.get("command", {}).get("op") == "center_profile":
+                raise hardware(f"robotd center_profile unavailable: {message}")
             if (code == -32601 or "unknown method" in message.lower()
                     or "method not found" in message.lower()
                     or ("api version" in message.lower() and "unsupported" in message.lower())):
@@ -710,6 +738,7 @@ class RadxaServo:
         reader, sock = self._ipc_reader, self._ipc_socket
         self._ipc_reader, self._ipc_socket = None, None
         self._session_id = None
+        self._maintenance = {}
         if reader:
             try:
                 reader.close()
@@ -726,6 +755,59 @@ class RadxaServo:
             raise hardware("servo maintenance session is not active")
         return self._robotd_call_sync({"action": "command", "session_id": self._session_id,
                                        "command": {"op": op, **fields}})
+
+    def _json_command(self, op: str, **fields) -> dict:
+        response = self._servo_command_sync(op, **fields)
+        try:
+            value = json.loads(bytes(response["data"]).decode())
+            if not isinstance(value, dict):
+                raise ValueError("expected an object")
+            return value
+        except (KeyError, ValueError, TypeError) as exc:
+            raise hardware(f"Invalid robotd {op} response: {exc}") from exc
+
+    def _read_profile(self) -> dict:
+        if self.sim:
+            return simulation_center_profile()
+        self._need_robotd_session()
+        profile = self._json_command("center_profile")
+        valid = (profile.get("schema") == "zelux.servo-maintenance/v1"
+                 and type(profile.get("available")) is bool and isinstance(profile.get("joints"), list)
+                 and isinstance(profile.get("capabilities"), dict))
+        if not valid:
+            raise hardware("Unsupported robotd servo maintenance profile")
+        if profile["available"]:
+            joints = profile["joints"]
+            if (not isinstance(profile.get("profile_id"), str) or not profile["profile_id"]
+                    or not isinstance(profile.get("unit"), str)
+                    or not all(type(profile.get(k)) is int for k in ("target", "ticks_per_turn",
+                               "position_min", "position_max", "offset_min", "offset_max"))
+                    or not profile["position_min"] <= profile["target"] <= profile["position_max"]
+                    or profile["ticks_per_turn"] <= 0 or profile["offset_min"] > profile["offset_max"]
+                    or not joints or not all(isinstance(j, dict) and type(j.get("id")) is int
+                               and 0 <= j["id"] < BROADCAST and isinstance(j.get("name"), str) for j in joints)
+                    or len({j["id"] for j in joints}) != len(joints)
+                    or not all(type(profile["capabilities"].get(k)) is bool for k in (
+                        "center", "restore", "goal", "torque", "read", "registers", "software_direction"))):
+                raise hardware("Invalid robotd servo maintenance profile")
+        return profile
+
+    async def center_profile(self) -> dict:
+        async with self._lock:
+            if not self._taken:
+                raise hardware("请先接管舵机维护会话")
+            try:
+                self._maintenance = await asyncio.to_thread(self._read_profile)
+            except Exception as error:
+                self._maintenance = {"schema": "zelux.servo-maintenance/v1", "available": False, "joints": [],
+                                     "capabilities": {}, "reason": str(error)}
+                raise
+            return self._maintenance
+
+    @property
+    def joint_ids(self) -> list[int]:
+        joints = self._maintenance.get("joints")
+        return [joint["id"] for joint in joints] if joints else list(JOINT_IDS)
 
     # ---------------- 生命周期 ----------------
     async def start(self) -> None:
@@ -764,6 +846,7 @@ class RadxaServo:
             if self.sim:
                 res = await asyncio.to_thread(self._open_and_ping)
                 self._taken = True
+                self._maintenance = self._read_profile()
                 self._missing = res["missing"]
                 self._start_poll()
                 return {"ok": True, "online": res["online"], "missing": self._missing,
@@ -790,6 +873,14 @@ class RadxaServo:
             lease_id = self._session_id
             try:
                 snapshot = await asyncio.to_thread(self._read_all_sync)
+                try:
+                    self._maintenance = await asyncio.to_thread(self._read_profile)
+                except Exception as exc:
+                    if not self._session_id:
+                        raise
+                    # Older daemons can still service their original commands.
+                    self._maintenance = {"schema": "zelux.servo-maintenance/v1", "available": False,
+                                         "joints": [], "capabilities": {}, "reason": str(exc)}
             except Exception:
                 # A failed initial bus read must not strand local "taken" state or the
                 # robotd lease. Explicit release is valid only on the original connection:
@@ -807,10 +898,10 @@ class RadxaServo:
                     self._taken = False
                     self._cache = {**self._cache, "bus": "shared"}
                 raise
-            self._missing = [sid for sid in JOINT_IDS if sid not in snapshot.get("ids", [])]
+            self._missing = [sid for sid in self.joint_ids if sid not in snapshot.get("ids", [])]
             self._start_poll()
             self.log.info("已通过 robotd 建立舵机维护会话：%d/%d 在线，用时 %d ms",
-                          snapshot.get("online", 0), len(JOINT_IDS), self._took_ms)
+                          snapshot.get("online", 0), len(self.joint_ids), self._took_ms)
             return {"ok": True, "online": snapshot.get("online", 0),
                     "missing": self._missing, "took_ms": self._took_ms}
 
@@ -831,6 +922,7 @@ class RadxaServo:
                 finally:
                     self._close_robotd_socket()
             self._taken = False
+            self._maintenance = {}
             self._cache = {**self._cache, "bus": "shared"}
             self.log.info("已交还舵机维护会话；舵机不卸力")
             return {"ok": True, "note": "舵机仍保持住，robotd 恢复控制"}
@@ -943,7 +1035,7 @@ class RadxaServo:
 
     async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False,
                           confirmed: bool = False) -> None:
-        if int(sid) not in JOINT_IDS or (int(reg) == 31 and abs(int(value)) > 2047):
+        if int(sid) not in self.joint_ids or (int(reg) == 31 and abs(int(value)) > 2047):
             raise hardware("invalid servo ID or HD-1910 offset")
         async with self._lock:
             if self.sim:
@@ -966,7 +1058,7 @@ class RadxaServo:
 
     async def servo_torque(self, on: bool, ids: list[int] | None = None) -> None:
         async with self._lock:
-            targets = [int(i) for i in (ids or JOINT_IDS)]
+            targets = [int(i) for i in (ids or self.joint_ids)]
             if self.sim:
                 proto = self._ensure()
                 items = [(i, bytes((1 if on else 0,))) for i in targets if i in JOINT_IDS]
@@ -982,9 +1074,11 @@ class RadxaServo:
         rows = []
         for sid, pos in goals.items():
             sid = int(sid)
-            if sid not in JOINT_IDS:
+            if sid not in self.joint_ids:
                 continue
-            rows.append((sid, max(0, min(FULL_TURN - 1, int(pos)))))
+            lower = self._maintenance.get("position_min", 0)
+            upper = self._maintenance.get("position_max", FULL_TURN - 1)
+            rows.append((sid, max(lower, min(upper, int(pos)))))
         if not rows:
             return
         async with self._lock:
@@ -1047,22 +1141,19 @@ class RadxaServo:
             return await asyncio.to_thread(self._read_all_sync)
 
     def snapshot_servos(self) -> dict:
-        return self._cache
+        return {**self._cache, "maintenance": self._maintenance}
 
     # ---------------- 标定辅助 ----------------
     async def servo_goal(self, sid: int, pos: int) -> dict:
-        if int(sid) not in JOINT_IDS or not 0 <= int(pos) < FULL_TURN:
+        if (int(sid) not in self.joint_ids or not self._maintenance.get("position_min", 0)
+                <= int(pos) <= self._maintenance.get("position_max", FULL_TURN - 1)):
             raise hardware("invalid servo goal")
         await self.write_goal_batch({int(sid): int(pos)}, speed=200)
         return {"id": int(sid), "pos": int(pos)}
 
-    def _read_center_sample(self, sid: int) -> dict:
+    def _simulation_center_sample(self, sid: int) -> dict:
         def read(address, length):
-            if self.sim:
-                data = self._ensure().read(sid, address, length)
-            else:
-                response = self._servo_command_sync("read_register", servo_id=sid, address=address, length=length)
-                data = bytes(response.get("data") or [])
+            data = self._ensure().read(sid, address, length)
             if not data or len(data) != length:
                 raise hardware(f"{sid} 号舵机寄存器 {address} 回读不完整，无法核对中位")
             return data
@@ -1082,23 +1173,54 @@ class RadxaServo:
             sample["identity"] = list(read(0, 5))
         return sample
 
-    async def center_backup(self, ids: list[int]) -> dict:
+    def _read_center_sample(self, sid: int, expected=None) -> dict:
+        if self.sim:
+            return simulation_center_preview(sid, self._simulation_center_sample(sid), expected)
+        guards = {"expected_position": expected["raw_pos"], "expected_offset": expected["offset"]} if expected else {}
+        return self._json_command("center_preview", servo_id=sid, **guards)
+
+    def _require_capability(self, name):
+        if self._maintenance.get("available") is not True or self._maintenance.get("capabilities", {}).get(name) is not True:
+            raise hardware(f"设备未提供舵机维护能力 {name}，请检查驱动及 robotd 版本")
+
+    def _validate_preview(self, sid, row, target):
+        profile = self._maintenance
+        if (sid not in self.joint_ids or not isinstance(row, dict) or
+                not all(type(row.get(k)) is int for k in ("id", "raw_pos", "pos", "target", "offset", "planned_offset"))
+                or row["id"] != sid or row["target"] != target or target != profile["target"]
+                or not 0 <= row["raw_pos"] <= 65535 or row.get("torque") is not False
+                or not profile["position_min"] <= row["pos"] <= profile["position_max"]
+                or not profile["offset_min"] <= row["offset"] <= profile["offset_max"]
+                or not profile["offset_min"] <= row["planned_offset"] <= profile["offset_max"]
+                or type(row.get("diff_deg")) not in (float, int) or not math.isfinite(row["diff_deg"])):
+            raise hardware(f"{sid} 号舵机中心预览与设备维护配置不一致")
+
+    async def center_backup(self, ids: list[int], expected: dict | None = None) -> dict:
         backup = {}
+        issues = []
+        self._require_capability("center")
+        if len(ids) > 1:
+            self._require_capability("restore")  # A failed batch must be able to roll back earlier writes.
         async with self._lock:
             if not self.sim:
                 self._need_robotd_session()
             for sid in ids:
-                backup[int(sid)] = await asyncio.to_thread(self._read_center_sample, int(sid))
-        try:
-            plan_center_offsets(backup)
-        except ValueError as exc:
-            raise hardware(str(exc)) from exc
+                try:
+                    checks = (expected[sid],) if expected is not None else ()
+                    row = await asyncio.to_thread(self._read_center_sample, sid, *checks)
+                    self._validate_preview(sid, row, self._maintenance["target"])
+                    backup[sid] = row
+                except Exception as exc:
+                    issues.append(f"{sid} 号：{exc}")
+        if issues:
+            raise hardware("中位预检未通过：" + "；".join(issues))
         return backup
 
     async def _offset_compare_set(self, sid: int, expected: int, offset: int,
                                   position: int | None = None) -> dict:
-        if abs(expected) > 2047 or abs(offset) > 2047:
-            raise hardware("HD-1910 offset must be within -2047..2047")
+        self._require_capability("restore" if position is None else "center")
+        if not all(self._maintenance["offset_min"] <= v <= self._maintenance["offset_max"] for v in (expected, offset)):
+            raise hardware("偏移超出设备维护配置范围")
         async with self._lock:
             if self.sim:
                 proto = self._ensure()
@@ -1108,8 +1230,8 @@ class RadxaServo:
                 if position is not None:
                     if abs(decode_signed_feedback(rec["pos"]) - decode_signed_feedback(position)) > 2:
                         raise hardware("center preview is stale")
-                    sample = await asyncio.to_thread(self._read_center_sample, sid)
-                    if plan_center_offsets({sid: sample})[sid] != offset:
+                    sample = await asyncio.to_thread(self._read_center_sample, sid, {"raw_pos": position, "offset": expected})
+                    if sample["planned_offset"] != offset:
                         raise hardware("center preview is stale")
                     ok = await asyncio.to_thread(proto.calibrate_to, sid, CENTER)
                 else:
@@ -1118,23 +1240,29 @@ class RadxaServo:
                     raise hardware("offset write failed")
                 return {"offset_before": expected, "offset_after": offset}
             self._need_robotd_session()
-            response = await asyncio.to_thread(self._servo_command_sync, "set_offset",
+            result = await asyncio.to_thread(self._json_command, "set_offset",
                 servo_id=sid, expected_offset=expected, offset=offset,
                 expected_position=position, confirmed=True)
-            return json.loads(bytes(response.get("data") or []).decode("utf-8"))
+            if (type(result.get("offset_before")) is not int or result["offset_before"] != expected
+                    or type(result.get("offset_after")) is not int or result["offset_after"] != offset):
+                raise hardware(f"{sid} 号舵机偏移写入回读与预期不一致，请检查保留的备份")
+            return result
 
     async def center_servos(self, ids: list[int], target: int = CENTER, backup: dict | None = None) -> dict:
-        if target != CENTER:
-            raise hardware("only HD-1910 center 2048 is supported")
-        rows = {int(k): v for k, v in (backup or {}).items()}
+        self._require_capability("center")
+        if len(ids) > 1:
+            self._require_capability("restore")
+        rows = backup or {}
         # Validate the entire batch before the first EEPROM write.
-        planned = plan_center_offsets({int(sid): rows[int(sid)] for sid in ids}, target)
+        if not ids or set(rows) != set(ids) or len(ids) != len(set(ids)):
+            raise hardware("中位批次与设备预览不一致")
+        for sid in ids:
+            self._validate_preview(sid, rows[sid], target)
         results = {}
         try:
             for sid in ids:
                 row = rows[int(sid)]
-                new = planned[int(sid)]
-                results[int(sid)] = await self._offset_compare_set(int(sid), int(row["offset"]), new, int(row["pos"]))
+                results[sid] = await self._offset_compare_set(sid, row["offset"], row["planned_offset"], row["raw_pos"])
         except Exception as error:
             failures = []
             for sid, result in reversed(list(results.items())):
@@ -1147,6 +1275,7 @@ class RadxaServo:
 
 
     async def restore_center_backup(self, backup: dict) -> dict:
+        self._require_capability("restore")
         restored = []
         planned = []
         if not isinstance(backup, dict) or not backup:
@@ -1164,7 +1293,8 @@ class RadxaServo:
             else:
                 raise hardware(f"中位备份 ID 格式错误：{key!r}；保留备份")
             target = row.get("offset") if isinstance(row, dict) else None
-            if sid not in JOINT_IDS or type(target) is not int or abs(target) > 2047:
+            if (sid not in self.joint_ids or type(target) is not int
+                    or not self._maintenance["offset_min"] <= target <= self._maintenance["offset_max"]):
                 raise hardware(f"{sid} 号备份 ID 或偏移无效（offset={target!r}）：保留备份，不执行恢复")
             if sid in targets:
                 raise hardware(f"中位备份包含重复舵机 {sid}：保留备份，不执行恢复")
@@ -1220,7 +1350,7 @@ class RadxaServo:
                 sid, ticks = int(item.get("id")), int(item.get("offset", 0))
             else:
                 sid, ticks = int(item[0]), int(item[1])
-            if sid in JOINT_IDS:
+            if sid in self.joint_ids:
                 rows.append((sid, ticks))
         if not rows:
             return 0

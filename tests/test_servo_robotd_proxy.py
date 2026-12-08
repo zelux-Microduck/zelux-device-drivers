@@ -118,6 +118,8 @@ class ServoRobotdProxyTests(unittest.IsolatedAsyncioTestCase):
             {"data": list(json.dumps({"items": [
                 {"id": 20, "raw": [0, 8, 0, 0, 0, 0, 80, 35], "torque": True}
             ]}).encode())},
+            {"data": list(json.dumps({"schema": "zelux.servo-maintenance/v1", "available": False,
+                                      "joints": [], "capabilities": {}}).encode())},
             {"active": False},
         ]
         from unittest.mock import Mock
@@ -137,12 +139,44 @@ class ServoRobotdProxyTests(unittest.IsolatedAsyncioTestCase):
             await servo.release()
         uart.assert_not_called()
         requests = [json.loads(call.args[0]) for call in sock.sendall.call_args_list]
-        self.assertEqual([r["method"] for r in requests], ["robot.servoSession"] * 3)
-        self.assertEqual([r["params"]["action"] for r in requests], ["begin", "command", "end"])
+        self.assertEqual([r["method"] for r in requests], ["robot.servoSession"] * 4)
+        self.assertEqual([r["params"]["action"] for r in requests], ["begin", "command", "command", "end"])
         self.assertIs(requests[0]["params"]["supported"], True)
         self.assertEqual(requests[1]["params"]["command"], {"op": "snapshot"})
+        self.assertEqual(requests[2]["params"]["command"], {"op": "center_profile"})
         self.assertFalse(servo._taken)
         sock.close.assert_called_once()
+
+    async def test_legacy_daemon_refuses_profile_but_keeps_lease_for_other_commands(self):
+        servo = self.make_servo()
+        servo._taken = False
+        servo._session_id = None
+        calls = []
+        def rpc(params):
+            action = params["action"]
+            if action == "begin":
+                return {"session_id": "legacy", "bus_protocol": "feetech-sts"}
+            if action == "end":
+                return {"active": False}
+            cmd = params["command"]["op"]
+            calls.append(cmd)
+            if cmd == "center_profile":
+                raise RuntimeError("unknown variant center_profile")
+            if cmd == "snapshot":
+                return {"data": b'{"items":[]}'}
+            return {}
+        servo._robotd_call_sync = rpc
+        with patch.object(servo, "_start_poll"):
+            await servo.take()
+            profile = servo.snapshot_servos()["maintenance"]
+            self.assertFalse(profile["available"])
+            self.assertIn("unknown variant", profile["reason"])
+            with self.assertRaisesRegex(Exception, "未提供"):
+                await servo.center_backup([20])
+            await servo.servo_torque(False, [20])
+            await servo.release()
+        self.assertEqual(calls, ["snapshot", "center_profile", "set_torque"])
+        self.assertIsNone(servo._session_id)
 
     async def test_missing_robotd_never_falls_back_to_uart(self):
         servo = self.make_servo()

@@ -1,7 +1,7 @@
 JOINT_IDS = [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34]
 
 JOINT_NAMES = [
-    "r_hip_yaw", "r_hip_roll", "r_hip_pitch", "r_knee", "r_ankle",
-    "l_hip_yaw", "l_hip_roll", "l_hip_pitch", "l_knee", "l_ankle",
-    "neck_pan", "neck_tilt", "head_pan", "head_tilt", "beak",
+    "right_hip_yaw", "right_hip_roll", "right_hip_pitch", "right_knee", "right_ankle",
+    "left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_knee", "left_ankle",
+    "neck_pitch", "head_pitch", "head_yaw", "head_roll", "mouth",
 ]
