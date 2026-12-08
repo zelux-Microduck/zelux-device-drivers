@@ -1,7 +1,10 @@
 """Service-only fan driver regression tests; no hardware is accessed."""
 import unittest
 import asyncio
-from unittest.mock import AsyncMock
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+from zelux_drivers import FanPwmSetup, FanServiceDriver, create
 from zelux_drivers.radxa.fan import RadxaFan, FanRequestError, FanUnavailable, FanHelper, FanOutcomeUnknown
 from zelux_drivers.contracts import FanDriver
 
@@ -24,13 +27,41 @@ class FanTests(unittest.IsolatedAsyncioTestCase):
         self.fan.helper.call.return_value = {"ok": True, "pct": 45}
         result = await self.fan.set_pct(self.instance["id"], 45)
         self.assertTrue(result["ok"])
+        item = self.fan.snapshot_fan()["items"][0]
+        self.assertEqual((item["pct"], item["control_mode"]), (45, "manual"))
         self.fan.helper.call.assert_awaited_once_with(
             {"op": "set", "instance_id": self.instance["id"], "pct": 45})
 
     async def test_legacy_index_resolves_from_inventory(self):
+        self.status["inventory"]["instances"].insert(0, {"id": "parked", "enabled": False})
         await self.fan.refresh()
         await self.fan.set_pct(0, 50)
         self.assertEqual(self.fan.helper.call.call_args.args[0]["instance_id"], self.instance["id"])
+        self.fan.helper.call.reset_mock()
+        with self.assertRaises(FanRequestError):
+            await self.fan.set_pct(-1, 50)
+        self.fan.helper.call.assert_not_awaited()
+
+    async def test_board_setup_uses_configured_endpoint_and_preserves_unknown_outcome(self):
+        ctx = SimpleNamespace(config=SimpleNamespace(fan_socket="/fan", pwm_setup_socket="/setup"))
+        fan = create("zelux.fan.radxa-pwm", ctx)
+        self.assertIs(type(fan), FanServiceDriver)
+        self.assertIsInstance(fan, RadxaFan)
+        self.assertIsInstance(fan, FanPwmSetup)
+        self.assertEqual(fan.info()["driver_id"], "zelux.fan.radxa-pwm")
+        reader, writer = AsyncMock(), AsyncMock()
+        writer.write, writer.close = Mock(), Mock()
+        reader.readline.return_value = b'{"ok":true}\n'
+        with patch("asyncio.open_unix_connection", AsyncMock(return_value=(reader, writer)), create=True) as connect:
+            with self.assertRaises(FanOutcomeUnknown):
+                await fan.pwm_setup("apply", token="token", confirm=True)
+        connect.assert_awaited_once_with("/setup")
+        self.assertEqual(json.loads(writer.write.call_args.args[0]),
+                         {"op": "apply", "api_version": 1, "token": "token", "confirm": True})
+        self.assertEqual(fan.helper.path, "/fan")
+        fan.setup_helper.call = AsyncMock(return_value={"ok": True})
+        await fan.pwm_setup("rollback", token="token", confirm="false")
+        self.assertIs(fan.setup_helper.call.call_args.args[0]["confirm"], False)
 
     async def test_snapshot_preserves_inventory_and_live_items(self):
         await self.fan.refresh()

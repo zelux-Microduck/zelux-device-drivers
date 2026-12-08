@@ -7,7 +7,7 @@
 - Feetech STS/SCS 舵机总线；
 - VL53L5CX ToF；
 - QMI8658、MPU6050、ICM42688 IMU；
-- Radxa PWM/Tach 风扇。
+- 通过 zelux-fan 管理 PWM/Tach 风扇，板卡引脚映射由设备端 profile 提供。
 - V4L2 / libcamera 摄像头。
 - D1 HAT 的 TLV320AIC3104 扬声器，提供音量、静音、试音和媒体播放设备。
 
@@ -25,7 +25,7 @@ imu = create("zelux.imu.multi-i2c", ctx)
 - `zelux.servo.feetech-sts-scs`
 - `zelux.tof.st-vl53l5cx`
 - `zelux.camera.v4l2-libcamera`
-- `zelux.fan.radxa-pwm` (风扇数量由设备实例配置决定)
+- `zelux.fan.radxa-pwm` 是共享服务驱动的稳定 ID，Radxa 和 Orange Pi 都使用此 ID。设备清单决定风扇数量，驱动从服务读取实例和运行状态。
 - `zelux.imu.multi-i2c`
 - `zelux.speaker.aic3104`
 
