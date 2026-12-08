@@ -1,4 +1,4 @@
-"""五类可更换设备的稳定驱动契约。"""
+"""可更换设备的稳定驱动契约。"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -12,6 +12,7 @@ class DeviceKind(StrEnum):
     CAMERA = "camera"
     FAN = "fan"
     IMU = "imu"
+    SPEAKER = "speaker"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,3 +83,16 @@ class FanDriver(DeviceDriver, Protocol):
 @runtime_checkable
 class ImuDriver(DeviceDriver, Protocol):
     def snapshot_imu(self) -> dict: ...
+
+
+@runtime_checkable
+class SpeakerDriver(DeviceDriver, Protocol):
+    @property
+    def playback_device(self) -> str:
+        """ALSA PCM name for media playback on this output."""
+        ...
+
+    async def status(self) -> dict: ...
+    async def set_volume(self, percent: int) -> dict: ...
+    async def set_muted(self, muted: bool) -> dict: ...
+    async def play_test(self) -> dict: ...

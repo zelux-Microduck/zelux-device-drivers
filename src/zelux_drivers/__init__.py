@@ -1,10 +1,11 @@
 """ZELUX 可插拔设备驱动及内置型号目录。"""
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 from .catalog import create, descriptor, descriptors, register
 from .contracts import (CameraDriver, DeviceDriver, DeviceKind, DriverDescriptor,
-                        FanDriver, ImuDriver, ServoDriver, ServoCenterDriver, TofDriver)
+                        FanDriver, ImuDriver, ServoDriver, ServoCenterDriver, SpeakerDriver, TofDriver)
+from .d1.speaker import Aic3104Speaker
 from .radxa import RadxaCamera, RadxaFan, RadxaIMU, RadxaServo, RadxaTof
 
 _VERSION = __version__
@@ -23,7 +24,11 @@ register(DriverDescriptor("zelux.fan.radxa-pwm", DeviceKind.FAN, _VERSION,
 register(DriverDescriptor("zelux.imu.multi-i2c", DeviceKind.IMU, _VERSION,
                           "ZELUX", ("QMI8658", "MPU6050", "ICM42688"),
                           ("acceleration", "gyroscope", "orientation", "auto-detect")), RadxaIMU)
+register(DriverDescriptor("zelux.speaker.aic3104", DeviceKind.SPEAKER, _VERSION,
+                          "Texas Instruments", ("TLV320AIC3104 (D1 HAT)",),
+                          ("volume", "mute", "test-tone", "playback")), Aic3104Speaker)
 
 __all__ = ["CameraDriver", "DeviceDriver", "DeviceKind", "DriverDescriptor", "FanDriver",
-           "ImuDriver", "ServoDriver", "ServoCenterDriver", "TofDriver", "create", "descriptor", "descriptors",
+           "ImuDriver", "ServoDriver", "ServoCenterDriver", "SpeakerDriver", "TofDriver", "create", "descriptor", "descriptors",
+           "Aic3104Speaker",
            "RadxaCamera", "RadxaFan", "RadxaIMU", "RadxaServo", "RadxaTof"]

@@ -1,6 +1,6 @@
 # ZELUX Device Drivers
 
-舵机、ToF、摄像头、风扇和 IMU 的可插拔驱动实现。本仓库独立于 Device Agent 发布。
+舵机、ToF、摄像头、风扇、IMU 和扬声器的可插拔驱动实现。本仓库独立于 Device Agent 发布。
 
 当前首批迁移内容：
 
@@ -9,6 +9,7 @@
 - QMI8658、MPU6050、ICM42688 IMU；
 - Radxa PWM/Tach 风扇。
 - V4L2 / libcamera 摄像头。
+- D1 HAT 的 TLV320AIC3104 扬声器，提供音量、静音、试音和媒体播放设备。
 
 业务侧使用稳定型号 ID 创建驱动，不直接导入实现类：
 
@@ -26,6 +27,7 @@ imu = create("zelux.imu.multi-i2c", ctx)
 - `zelux.camera.v4l2-libcamera`
 - `zelux.fan.radxa-pwm` (风扇数量由设备实例配置决定)
 - `zelux.imu.multi-i2c`
+- `zelux.speaker.aic3104`
 
 ```powershell
 python -m pip install -e .

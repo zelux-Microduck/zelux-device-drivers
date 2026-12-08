@@ -1,5 +1,5 @@
 from zelux_drivers import (CameraDriver, DeviceKind, FanDriver, ImuDriver, ServoDriver,
-                           TofDriver, create, descriptor, descriptors)
+                           SpeakerDriver, TofDriver, create, descriptor, descriptors)
 
 
 class Context:
@@ -36,6 +36,7 @@ def test_factories_satisfy_complete_contracts():
     assert isinstance(create("zelux.camera.v4l2-libcamera", ctx), CameraDriver)
     assert isinstance(create("zelux.fan.radxa-pwm", ctx), FanDriver)
     assert isinstance(create("zelux.imu.multi-i2c", ctx), ImuDriver)
+    assert isinstance(create("zelux.speaker.aic3104", ctx), SpeakerDriver)
 
 
 def test_hd1910_optional_maintenance_contract():
