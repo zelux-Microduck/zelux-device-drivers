@@ -24,7 +24,8 @@ def test_jpeg_chunk_boundaries_and_multiple_frames():
 
 @pytest.mark.parametrize('data, message', [(b'', 'stopped'),
                          (b'invalid\xff\xd9', 'Invalid'),
-                         (b'x' * (2 * 1024 * 1024 + 1), 'exceeds')])
+                         (b'x' * (2 * 1024 * 1024 + 1), 'exceeds')],
+                         ids=['eof', 'invalid-jpeg', 'oversized'])
 def test_invalid_or_unbounded_encoder_output_fails(data, message):
     async def check():
         reader = asyncio.StreamReader()
@@ -65,7 +66,7 @@ def test_preview_close_reaps_both_processes_and_releases_camera():
             calls.append((args, kwargs))
             return worker if len(calls) == 1 else encoder
         with patch('shutil.which', return_value='ffmpeg'), \
-             patch.object(camera, '_device_capabilities', return_value=('sunxi-vin', 0)), \
+             patch.object(camera, '_device_capabilities', return_value=('sunxi-vin', 0x1000)), \
              patch.object(camera, '_sunxi_environment', return_value={'LD_LIBRARY_PATH': '/isolated'}), \
              patch('asyncio.create_subprocess_exec', side_effect=spawn):
             stream = camera.preview_frames()
@@ -81,6 +82,36 @@ def test_preview_close_reaps_both_processes_and_releases_camera():
         assert '--stream' in calls[0][0]
         assert calls[0][1]['env'] == {'LD_LIBRARY_PATH': '/isolated'}
         assert 'env' not in calls[1][1]
+    asyncio.run(check())
+
+
+def test_uvc_preview_uses_only_the_selected_device_and_releases_it():
+    async def check():
+        camera = RadxaCamera(None, device='/dev/video7')
+        class Encoder:
+            returncode = None
+            def terminate(self):
+                self.returncode = 0
+            async def wait(self):
+                return self.returncode
+        encoder = Encoder()
+        encoder.stdout = asyncio.StreamReader()
+        encoder.stdout.feed_data(b'\xff\xd8uvc\xff\xd9')
+        encoder.stdout.feed_eof()
+        with patch('shutil.which', return_value='ffmpeg'), \
+             patch.object(camera, '_device_capabilities', return_value=('uvcvideo', 1)) as probe, \
+             patch.object(camera, '_sunxi_environment', side_effect=AssertionError('unexpected ISP')), \
+             patch('asyncio.create_subprocess_exec', return_value=encoder) as spawn:
+            stream = camera.preview_frames()
+            assert await anext(stream) == b'\xff\xd8uvc\xff\xd9'
+            assert camera.info()['preview_available']
+            probe.assert_called_once()
+            await stream.aclose()
+            assert encoder.returncode == 0 and not camera._lock.locked()
+        spawn.assert_awaited_once()
+        command = spawn.await_args.args
+        assert command[0] == 'ffmpeg' and command[command.index('-i') - 1:command.index('-i') + 2] == ('v4l2', '-i', camera.device)
+        assert command[-2:] == ('image2pipe', 'pipe:1')
     asyncio.run(check())
 
 

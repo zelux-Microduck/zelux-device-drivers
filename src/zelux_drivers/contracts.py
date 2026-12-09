@@ -1,6 +1,7 @@
 """可更换设备的稳定驱动契约。"""
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -66,8 +67,15 @@ class TofDriver(DeviceDriver, Protocol):
 
 @runtime_checkable
 class CameraDriver(DeviceDriver, Protocol):
+    """Capture a still image. info() may report snapshot_available and preview_available."""
     async def snapshot(self, path: str) -> bool: ...
     def stream_url(self) -> str | None: ...
+
+
+@runtime_checkable
+class CameraPreviewDriver(CameraDriver, Protocol):
+    """Optional continuous capture. Yield one complete JPEG per item and release on close."""
+    def preview_frames(self) -> AsyncIterator[bytes]: ...
 
 
 @runtime_checkable

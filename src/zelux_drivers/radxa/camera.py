@@ -16,12 +16,15 @@ from pathlib import Path
 class RadxaCamera:
     def __init__(self, ctx, device: str | None = None, stream_port: int = 8443) -> None:
         self.ctx = ctx
-        self.device = device
+        configured_device = getattr(getattr(ctx, 'config', None), 'camera_device', None)
+        self.device = configured_device if device is None else device
         self.stream_port = stream_port
         self.last_error = ''
         self._lock = asyncio.Lock()
         self._detected_device = None
-        self._capabilities = {}
+        self._node_identity = None
+        self._node_caps = None
+        self._libcamera_verified = False
         self._preview_cleanup = None
 
     async def start(self) -> None:
@@ -36,15 +39,20 @@ class RadxaCamera:
 
     def info(self) -> dict:
         # Opening/closing a VIN node during capture can reset its pipeline.
-        dev = self.device or self._detected_device
-        if dev is None and not self._lock.locked():
-            dev = self._video_device()
-            self._detected_device = dev
+        dev = self._detected_device
+        error = self.last_error
+        if not self._lock.locked():
+            try:
+                dev = self._video_device()
+            except RuntimeError as exc:
+                dev, error = None, str(exc)
         tools = [name for name in ('ffmpeg', 'rpicam-still', 'libcamera-still') if shutil.which(name)]
-        return {"driver": "v4l2-libcamera", "device": dev,
-                "available": bool(tools) and bool(dev or any(t != 'ffmpeg' for t in tools)),
-                "tools": tools, "last_error": self.last_error,
-                "verified": False if self.last_error else None}
+        v4l2 = dev is not None and 'ffmpeg' in tools
+        libcamera = not self.device and any(t != 'ffmpeg' for t in tools)
+        return {"driver": "v4l2-libcamera", "device": self.device or dev,
+                "available": v4l2 or (libcamera and self._libcamera_verified),
+                "snapshot_available": v4l2 or libcamera, "preview_available": v4l2,
+                "tools": tools, "last_error": error, "verified": False if error else None}
 
     async def snapshot(self, path: str) -> bool:
         # HTTP disconnect and child shutdown are asynchronous. Do not probe or
@@ -65,12 +73,22 @@ class RadxaCamera:
     def _capture_capabilities(self, device):
         # A failed QUERYCAP (e.g. EBUSY) is not evidence of a generic V4L2
         # camera. Reopening/closing a VIN node may itself reset its pipeline.
-        if device not in self._capabilities:
-            value = self._device_capabilities(Path(device))
-            if not value[0]:
-                raise RuntimeError('Cannot identify camera driver; device may still be busy')
-            self._capabilities[device] = value
-        return self._capabilities[device]
+        path = Path(device)
+        try:
+            stat = path.stat()
+            identity = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
+        except OSError:
+            identity = None
+        if self._detected_device == device and self._node_identity == identity:
+            return self._node_caps
+        driver, caps = self._device_capabilities(path)
+        if not driver:
+            raise RuntimeError(f'Cannot identify camera driver at {device}; device may be absent or busy')
+        if caps & (0x4000 | 0x8000) or not (caps & 1 or (driver == 'sunxi-vin' and caps & 0x1000)):
+            raise RuntimeError(f'{device} is not a supported V4L2 capture node')
+        self._detected_device, self._node_identity = device, identity
+        self._node_caps = (driver, caps)
+        return self._node_caps
 
     async def preview_frames(self):
         """One bounded, isolated capture/encoder pair; disconnect releases hardware."""
@@ -89,8 +107,8 @@ class RadxaCamera:
             return await self._capture(output, target)
 
     async def _capture(self, output: Path, target: Path) -> bool:
-        dev = self.device or self._detected_device or self._video_device()
-        self._detected_device = dev
+        self._libcamera_verified = False
+        dev = self._video_device()
         commands = []
         if dev and shutil.which("ffmpeg"):
             driver, _ = self._capture_capabilities(dev)
@@ -126,6 +144,7 @@ class RadxaCamera:
                         errors.append(command[0] + ': output is not PNG')
                         continue
                     os.replace(output, target)
+                    self._libcamera_verified = command[0] in ('rpicam-still', 'libcamera-still')
                     self.last_error = ''
                     return True
                 errors.append(command[0] + ': no valid image')
@@ -174,19 +193,29 @@ class RadxaCamera:
         return env
 
     def stream_url(self) -> str | None:
-        # No Agent streaming route exists yet; an unrelated open port is not a stream.
+        # Local preview uses preview_frames(); this driver has no external stream URL.
         return None
 
-    @staticmethod
-    def _video_device() -> str | None:
-        return next((str(path) for path in sorted(Path('/dev').glob('video*'))
-                     if RadxaCamera._capture_device(path)), None)
-
-    @staticmethod
-    def _capture_device(path: Path) -> bool:
-        driver, caps = RadxaCamera._device_capabilities(path)
-        return not bool(caps & (0x4000 | 0x8000)) and (
-            bool(caps & 1) or (driver == 'sunxi-vin' and bool(caps & 0x1000)))
+    def _video_device(self) -> str | None:
+        first = self.device or self._detected_device
+        if first:
+            try:
+                self._capture_capabilities(first)
+                return first
+            except RuntimeError:
+                self._detected_device = None
+                if self.device:
+                    raise
+        for path in sorted(Path('/dev').glob('video*')):
+            device = str(path)
+            if device == first:
+                continue
+            try:
+                self._capture_capabilities(device)
+                return device
+            except RuntimeError:
+                continue
+        return None
 
     @staticmethod
     def _device_capabilities(path: Path) -> tuple[str, int]:

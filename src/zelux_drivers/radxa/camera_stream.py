@@ -1,7 +1,6 @@
 """Demand-driven MJPEG preview, without restarting ISP for every frame."""
 import asyncio
 from contextlib import aclosing
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -67,44 +66,46 @@ async def preview_frames(camera):
     await camera._lock.acquire()
     worker = encoder = pump = None
     try:
-        device = camera.device or camera._detected_device or camera._video_device()
+        device = camera._video_device()
         if not device or not shutil.which('ffmpeg'):
             raise RuntimeError('Camera device or FFmpeg unavailable')
-        camera._detected_device = device
-        if camera._capture_capabilities(device)[0] != 'sunxi-vin':
-            raise RuntimeError('Continuous preview currently requires sunxi-vin')
-        # Vendor libraries can log every frame; never grow a temporary log forever.
-        with open(os.devnull, 'wb') as errors:
-            try:
-                worker = await asyncio.create_subprocess_exec(
-                    sys.executable, str(Path(__file__).with_name('sunxi_capture.py')),
-                    '--device', device, '--stream', '--fps', '10',
-                    stdout=asyncio.subprocess.PIPE, stderr=errors,
-                    env=camera._sunxi_environment())
-                encoder = await asyncio.create_subprocess_exec(
-                    'ffmpeg', '-hide_banner', '-loglevel', 'error', '-threads', '1',
-                    '-probesize', '32', '-analyzeduration', '0',
-                    '-f', 'rawvideo', '-pixel_format', 'nv12', '-video_size', '640x480',
-                    '-framerate', '10', '-i', 'pipe:0', '-an', '-c:v', 'mjpeg',
-                    '-threads', '1', '-q:v', '5', '-f', 'image2pipe', 'pipe:1',
-                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=errors)
+        if camera._capture_capabilities(device)[0] == 'sunxi-vin':
+            worker = await asyncio.create_subprocess_exec(
+                sys.executable, str(Path(__file__).with_name('sunxi_capture.py')),
+                '--device', device, '--stream', '--fps', '10',
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                env=camera._sunxi_environment())
+            source = ['-probesize', '32', '-analyzeduration', '0', '-f', 'rawvideo',
+                      '-pixel_format', 'nv12', '-video_size', '640x480', '-framerate', '10', '-i', 'pipe:0']
+            filters = []
+        else:
+            # Let the webcam negotiate its input mode. Bound the preview rate
+            # and frame dimensions independently of the modes it can capture.
+            source = ['-f', 'v4l2', '-i', device]
+            filters = ['-vf', 'fps=10,scale=w=min(640\\,iw):h=min(480\\,ih):force_original_aspect_ratio=decrease']
+        encoder = await asyncio.create_subprocess_exec(
+            'ffmpeg', '-hide_banner', '-loglevel', 'error', '-threads', '1',
+            *source, *filters, '-an', '-c:v', 'mjpeg', '-threads', '1',
+            '-q:v', '5', '-f', 'image2pipe', 'pipe:1',
+            stdin=asyncio.subprocess.PIPE if worker else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        if worker:
+            async def transfer():
+                try:
+                    while chunk := await worker.stdout.read(65536):
+                        encoder.stdin.write(chunk)
+                        await encoder.stdin.drain()
+                finally:
+                    encoder.stdin.close()
 
-                async def transfer():
-                    try:
-                        while chunk := await worker.stdout.read(65536):
-                            encoder.stdin.write(chunk)
-                            await encoder.stdin.drain()
-                    finally:
-                        encoder.stdin.close()
-
-                pump = asyncio.create_task(transfer())
-                async with aclosing(jpeg_frames(encoder.stdout)) as frames:
-                    async for frame in frames:
-                        camera.last_error = ''
-                        yield frame
-            except Exception as exc:
-                camera.last_error = str(exc)
-                raise
+            pump = asyncio.create_task(transfer())
+        async with aclosing(jpeg_frames(encoder.stdout)) as frames:
+            async for frame in frames:
+                camera.last_error = ''
+                yield frame
+    except Exception as exc:
+        camera.last_error = str(exc)
+        raise
     finally:
         async def cleanup():
             try:

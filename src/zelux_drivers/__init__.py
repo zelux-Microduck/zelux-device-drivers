@@ -3,7 +3,7 @@
 __version__ = "1.9.0"
 
 from .catalog import create, descriptor, descriptors, register
-from .contracts import (CameraDriver, DeviceDriver, DeviceKind, DriverDescriptor,
+from .contracts import (CameraDriver, CameraPreviewDriver, DeviceDriver, DeviceKind, DriverDescriptor,
                         FanDriver, FanPwmSetup, ImuDriver, ServoDriver, ServoCenterDriver, SpeakerDriver, TofDriver)
 from .d1.speaker import Aic3104Speaker
 from .fan import FAN_DRIVER_ID, FanServiceDriver
@@ -29,7 +29,7 @@ register(DriverDescriptor("zelux.speaker.aic3104", DeviceKind.SPEAKER, _VERSION,
                           "Texas Instruments", ("TLV320AIC3104 (D1 HAT)",),
                           ("volume", "mute", "test-tone", "playback")), Aic3104Speaker)
 
-__all__ = ["CameraDriver", "DeviceDriver", "DeviceKind", "DriverDescriptor", "FanDriver", "FanPwmSetup", "FanServiceDriver",
+__all__ = ["CameraDriver", "CameraPreviewDriver", "DeviceDriver", "DeviceKind", "DriverDescriptor", "FanDriver", "FanPwmSetup", "FanServiceDriver",
            "ImuDriver", "ServoDriver", "ServoCenterDriver", "SpeakerDriver", "TofDriver", "create", "descriptor", "descriptors",
            "Aic3104Speaker",
            "RadxaCamera", "RadxaFan", "RadxaIMU", "RadxaServo", "RadxaTof"]

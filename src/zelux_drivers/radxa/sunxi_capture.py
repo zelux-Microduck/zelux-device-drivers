@@ -126,7 +126,10 @@ def capture(device: str, output: Path | None, frames: int = 45, fps: int = 10) -
             ioctl(15, value)
 
         isp = Isp()
-        isp.start(int(Path(device).name.removeprefix('video')))
+        # A configured /dev/v4l/by-path alias can point to any videoN. Match
+        # the ISP to the device we actually opened, including after hotplug.
+        node = Path(f'/proc/self/fd/{fd}').resolve(strict=True)
+        isp.start(int(node.name.removeprefix('video')))
         ioctl(18, bytearray(struct.pack('I', 9)), write_only=True)
         streaming = True
         deadline = time.monotonic() + 5
