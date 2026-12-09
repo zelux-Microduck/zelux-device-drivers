@@ -58,6 +58,22 @@ class SpeakerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "denied")
         self.alsa.assert_not_awaited()
 
+    async def test_driver_reports_why_output_cannot_be_tested(self):
+        for control, value, expected in [
+            ("Line Playback Switch", "off,on", "左右声道"),
+            ("Line Playback Switch", "off,off", "静音"),
+            ("PCM Playback Volume", "0,0", "音量为零"),
+        ]:
+            with self.subTest(control=control, value=value), patch.dict(self.values, {control: value}):
+                state = await self.driver.status()
+                self.assertTrue(state["available"])
+                self.assertFalse(state["can_test"])
+                self.assertIn(expected, state["reason"])
+                with self.assertRaises(SpeakerError) as failure:
+                    await self.driver.play_test()
+                self.assertEqual(str(failure.exception), state["reason"])
+                self.assertFalse(self.played)
+
     async def test_bad_controls_make_status_unavailable_and_block_writes(self):
         for bad_value in ["unparseable", "119,119"]:
             self.values["Line DAC Playback Volume"] = bad_value

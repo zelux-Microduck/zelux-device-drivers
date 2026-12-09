@@ -100,13 +100,20 @@ class Aic3104Speaker:
         volume = None
         if pcm[0] == pcm[1]:
             volume = max(1, round(100 * 10 ** ((pcm[0] - 127) / 40))) if pcm[0] else 0
-        return {
+        state = {
             "available": True,
             "volume": volume,
             "muted": switches == ("off", "off"),
             "line_balanced": switches[0] == switches[1],
             "can_test": switches == ("on", "on") and all(pcm) and all(dac),
         }
+        if not state["line_balanced"]:
+            state["reason"] = "左右声道静音状态不同，请统一静音或取消静音后再试音。"
+        elif state["muted"]:
+            state["reason"] = "已静音，请先取消静音再试音。"
+        elif not state["can_test"]:
+            state["reason"] = "PCM 或 Line DAC 声道音量为零，请检查输出音量。"
+        return state
 
     async def status(self) -> dict:
         async with self._lock:
@@ -140,6 +147,6 @@ class Aic3104Speaker:
         async with self._lock:
             current = await self._read_state()
             if not current["can_test"]:
-                raise SpeakerError("请先取消静音并检查 Line DAC 和 PCM 状态", "not_ready")
+                raise SpeakerError(current["reason"], "not_ready")
             await _alsa("aplay", "-q", "-D", self.playback_device, audio=_test_tone())
             return {**current, "test_played": True}
