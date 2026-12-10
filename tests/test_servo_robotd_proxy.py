@@ -33,6 +33,27 @@ class ServoRobotdProxyTests(unittest.IsolatedAsyncioTestCase):
 "data": [2, 128], "eeprom": True, "confirmed": True,
         })
 
+    async def test_pose_limits_use_readonly_position_mode_and_real_stops(self):
+        servo = self.make_servo()
+        data = bytearray(25)
+        data[:4] = bytes([100, 0, 184, 11])  # 100..3000
+        def rpc(params):
+            self.assertEqual(params["session_id"], "session-token")
+            self.assertEqual(params["command"], {"op": "read_register", "servo_id": 20,
+                                                 "address": 9, "length": 25})
+            return {"data": list(data)}
+        servo._robotd_call_sync = rpc
+        for mode in (0, 4):
+            data[24] = mode
+            self.assertEqual(await servo.servo_pose_limits(20), (100, 3000))
+        data[24] = 1
+        with self.assertRaisesRegex(Exception, "位置模式"):
+            await servo.servo_pose_limits(20)
+        data[24] = 4
+        data[2:4] = bytes([50, 0])
+        with self.assertRaisesRegex(Exception, "限位无效"):
+            await servo.servo_pose_limits(20)
+
     async def test_unconfirmed_ram_write_is_forwarded_as_unconfirmed(self):
         servo = self.make_servo()
         calls = []

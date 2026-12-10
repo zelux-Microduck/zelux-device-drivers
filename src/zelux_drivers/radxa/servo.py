@@ -1095,6 +1095,23 @@ class RadxaServo:
     async def servo_sync_goal(self, goals: dict[int, int]) -> None:
         await self.write_goal_batch(goals)
 
+    async def servo_pose_limits(self, sid: int) -> tuple[int, int]:
+        """Read the HD-1910 angle stops and operating mode in one transaction."""
+        async with self._lock:
+            if self.sim:
+                raw = await asyncio.to_thread(self._ensure().read, sid, 9, 25)
+            else:
+                self._need_robotd_session()
+                reply = await asyncio.to_thread(self._servo_command_sync, "read_register",
+                                                servo_id=sid, address=9, length=25)
+                raw = bytes(reply.get("data") or [])
+        if not raw or len(raw) != 25 or raw[24] not in (0, 4):
+            raise hardware(f"{sid} 号舵机未确认处于位置模式")
+        lower, upper = _le16(raw, 0), _le16(raw, 2)
+        if not 0 <= lower < upper < FULL_TURN:
+            raise hardware(f"{sid} 号舵机角度限位无效（{lower}–{upper}）")
+        return lower, upper
+
     def _read_all_sync(self) -> dict:
         if self.sim:
             proto = self._proto
