@@ -10,6 +10,7 @@ import struct
 import wave
 
 from ..errors import SpeakerError
+from .microphone import Aic3104Inputs
 
 
 _CARD = "aic3104"
@@ -18,17 +19,17 @@ _LINE_DAC = "Line DAC Playback Volume"
 _LINE_SWITCH = "Line Playback Switch"
 
 
-async def _alsa(*command: str, audio: bytes | None = None) -> str:
+async def _alsa(*command: str) -> str:
     try:
         child = await asyncio.create_subprocess_exec(
-            *command, stdin=asyncio.subprocess.PIPE if audio is not None else asyncio.subprocess.DEVNULL,
+            *command, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env={**os.environ, "LC_ALL": "C"},
         )
     except OSError as exc:
         raise SpeakerError(f"无法运行 {command[0]}：{exc.strerror}") from None
     try:
-        output, error = await asyncio.wait_for(child.communicate(audio), timeout=3)
+        output, error = await asyncio.wait_for(child.communicate(), timeout=3)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         if child.returncode is None:
             try:
@@ -81,6 +82,8 @@ class Aic3104Speaker:
 
     def __init__(self, ctx=None) -> None:
         self._lock = asyncio.Lock()
+        self._ctx = ctx
+        self.inputs = Aic3104Inputs(_mixer)
 
     async def start(self) -> None:
         pass
@@ -143,10 +146,17 @@ class Aic3104Speaker:
             await _mixer("cset", _LINE_SWITCH, "off,off" if muted else "on,on")
             return await self._read_state()
 
-    async def play_test(self) -> dict:
+    async def test_signal(self) -> tuple[dict, bytes]:
         async with self._lock:
             current = await self._read_state()
             if not current["can_test"]:
                 raise SpeakerError(current["reason"], "not_ready")
-            await _alsa("aplay", "-q", "-D", self.playback_device, audio=_test_tone())
-            return {**current, "test_played": True}
+            return current, _test_tone()
+
+    async def play_test(self) -> dict:
+        current, wav = await self.test_signal()
+        owner = getattr(getattr(self._ctx, "hub", None), "audio", None)
+        if owner is None:
+            raise SpeakerError("主控音频服务未就绪", "not_ready")
+        await owner.play_wav(wav, kind="test")
+        return {**current, "test_played": True}

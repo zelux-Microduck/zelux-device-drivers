@@ -1,6 +1,6 @@
 """ZELUX 可插拔设备驱动及内置型号目录。"""
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 from .catalog import create, descriptor, descriptors, register
 from .contracts import (CameraDriver, CameraPreviewDriver, DeviceDriver, DeviceKind, DriverDescriptor,

@@ -3,6 +3,7 @@ import io
 import struct
 import unittest
 import wave
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from zelux_drivers import create
@@ -12,16 +13,16 @@ from zelux_drivers.errors import SpeakerError
 
 class SpeakerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.driver = create("zelux.speaker.aic3104", None)
+        async def play(wav, *, kind):
+            self.assertEqual(kind, "test")
+            self.played.append(wav)
+        ctx = SimpleNamespace(hub=SimpleNamespace(audio=SimpleNamespace(play_wav=play)))
+        self.driver = create("zelux.speaker.aic3104", ctx)
         self.values = {"PCM Playback Volume": "127,127", "Line DAC Playback Volume": "118,118",
                        "Line Playback Switch": "on,on"}
         self.played = []
 
-        async def alsa(*args, audio=None):
-            if args[0] == "aplay":
-                self.assertEqual(args, ("aplay", "-q", "-D", "plughw:CARD=aic3104,DEV=0"))
-                self.played.append(audio)
-                return ""
+        async def alsa(*args):
             self.assertEqual(args[:3], ("amixer", "-c", "aic3104"))
             name = args[4].removeprefix("name=")
             if args[3] == "cset":
